@@ -11,10 +11,26 @@ const PORT = process.env.PORT || 3000;
 const uri = process.env.MONGODB_URI;
 const dbName = process.env.DB_NAME;
 
-app.use(express.json());
-
 let db;
 let mongoClient;
+
+// ======================================
+// LOGGER MIDDLEWARE
+// ======================================
+
+// Log every incoming HTTP request
+app.use((req, res, next) => {
+    const timestamp = new Date().toISOString();
+
+    console.log(
+        `[${timestamp}] ${req.method} ${req.originalUrl}`
+    );
+
+    next();
+});
+
+// Allow the server to receive JSON data
+app.use(express.json());
 
 // ======================================
 // HOME ROUTE
@@ -27,21 +43,26 @@ app.get("/", (req, res) => {
 });
 
 // ======================================
-// GET ALL LESSONS
+// GET - RETRIEVE ALL LESSONS
 // ======================================
 
 app.get("/lessons", async (req, res) => {
     try {
         const lessons = await db
             .collection("lessons")
-            .find({}, { projection: { _id: 0 } })
+            .find({}, {
+                projection: { _id: 0 }
+            })
             .sort({ id: 1 })
             .toArray();
 
         res.json(lessons);
 
     } catch (error) {
-        console.error("Error loading lessons:", error.name);
+        console.error(
+            "Error loading lessons:",
+            error.name
+        );
 
         res.status(500).json({
             message: "Failed to load lessons"
@@ -50,8 +71,7 @@ app.get("/lessons", async (req, res) => {
 });
 
 // ======================================
-// POST - SAVE CUSTOMER ORDER
-// AND AUTOMATICALLY REDUCE SPACES
+// POST - SAVE ORDER AND REDUCE SPACES
 // ======================================
 
 app.post("/orders", async (req, res) => {
@@ -60,7 +80,7 @@ app.post("/orders", async (req, res) => {
     try {
         const { name, phone, lessonIds } = req.body || {};
 
-        // Validate customer details
+        // Validate customer information
         if (
             typeof name !== "string" ||
             !/^[A-Za-z ]+$/.test(name.trim()) ||
@@ -77,7 +97,7 @@ app.post("/orders", async (req, res) => {
             });
         }
 
-        // Count spaces requested for each lesson
+        // Count requested spaces for each lesson
         const quantities = new Map();
 
         for (const id of lessonIds) {
@@ -87,7 +107,7 @@ app.post("/orders", async (req, res) => {
             );
         }
 
-        // Start a MongoDB transaction
+        // Start MongoDB transaction
         session = mongoClient.startSession();
 
         let confirmation;
@@ -95,10 +115,9 @@ app.post("/orders", async (req, res) => {
         await session.withTransaction(async () => {
             let total = 0;
 
-            // Process each selected lesson
             for (const [id, quantity] of quantities) {
 
-                // Find the lesson in MongoDB
+                // Find the selected lesson
                 const lesson = await db
                     .collection("lessons")
                     .findOne(
@@ -106,11 +125,11 @@ app.post("/orders", async (req, res) => {
                         { session }
                     );
 
-                // Check that the lesson exists
                 if (!lesson) {
                     const error = new Error(
                         "One or more lessons are invalid"
                     );
+
                     error.statusCode = 400;
                     throw error;
                 }
@@ -123,6 +142,7 @@ app.post("/orders", async (req, res) => {
                     const error = new Error(
                         "Not enough available spaces"
                     );
+
                     error.statusCode = 409;
                     throw error;
                 }
@@ -136,25 +156,27 @@ app.post("/orders", async (req, res) => {
                             spaces: { $gte: quantity }
                         },
                         {
-                            $inc: { spaces: -quantity }
+                            $inc: {
+                                spaces: -quantity
+                            }
                         },
                         { session }
                     );
 
-                // Check whether the update succeeded
                 if (updateResult.modifiedCount !== 1) {
                     const error = new Error(
                         "Not enough available spaces"
                     );
+
                     error.statusCode = 409;
                     throw error;
                 }
 
-                // Calculate the lesson cost
+                // Calculate total price
                 total += lesson.price * quantity;
             }
 
-            // Create the order document
+            // Create customer order
             const order = {
                 name: name.trim(),
                 phone: phone.trim(),
@@ -164,7 +186,7 @@ app.post("/orders", async (req, res) => {
                 createdAt: new Date()
             };
 
-            // Save the order to MongoDB
+            // Save order to MongoDB
             const result = await db
                 .collection("orders")
                 .insertOne(order, { session });
@@ -176,11 +198,13 @@ app.post("/orders", async (req, res) => {
             };
         });
 
-        // Return successful booking response
         res.status(201).json(confirmation);
 
     } catch (error) {
-        console.error("Booking error:", error.name);
+        console.error(
+            "Booking error:",
+            error.name
+        );
 
         res.status(error.statusCode || 500).json({
             message: error.statusCode
@@ -214,7 +238,7 @@ app.put("/lessons/:id", async (req, res) => {
             });
         }
 
-        // Fields that can be updated
+        // Allowed fields
         const allowedFields = [
             "subject",
             "location",
@@ -223,7 +247,6 @@ app.put("/lessons/:id", async (req, res) => {
             "icon"
         ];
 
-        // Validate update object
         if (
             !updates ||
             typeof updates !== "object" ||
@@ -284,7 +307,7 @@ app.put("/lessons/:id", async (req, res) => {
             });
         }
 
-        // Update the lesson
+        // Update MongoDB lesson
         const result = await db
             .collection("lessons")
             .updateOne(
@@ -292,19 +315,20 @@ app.put("/lessons/:id", async (req, res) => {
                 { $set: updates }
             );
 
-        // Check whether the lesson exists
         if (result.matchedCount === 0) {
             return res.status(404).json({
                 message: "Lesson not found"
             });
         }
 
-        // Retrieve the updated lesson
+        // Retrieve updated lesson
         const updatedLesson = await db
             .collection("lessons")
             .findOne(
                 { id: lessonId },
-                { projection: { _id: 0 } }
+                {
+                    projection: { _id: 0 }
+                }
             );
 
         res.json({
@@ -313,7 +337,10 @@ app.put("/lessons/:id", async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Lesson update error:", error.name);
+        console.error(
+            "Lesson update error:",
+            error.name
+        );
 
         res.status(500).json({
             message: "Failed to update lesson"
@@ -322,12 +349,15 @@ app.put("/lessons/:id", async (req, res) => {
 });
 
 // ======================================
-// CONNECT TO MONGODB AND START SERVER
+// MONGODB CONNECTION AND SERVER
 // ======================================
 
 async function startServer() {
     if (!uri || !dbName) {
-        console.error("MongoDB configuration is missing.");
+        console.error(
+            "MongoDB configuration is missing."
+        );
+
         process.exitCode = 1;
         return;
     }
@@ -344,14 +374,18 @@ async function startServer() {
         // Select database
         db = mongoClient.db(dbName);
 
-        // Verify database connection
+        // Check database connection
         await db.command({ ping: 1 });
 
-        console.log("MongoDB connected successfully!");
+        console.log(
+            "MongoDB connected successfully!"
+        );
 
         // Start Express server
         app.listen(PORT, () => {
-            console.log(`Server running on port ${PORT}`);
+            console.log(
+                `Server running on port ${PORT}`
+            );
         });
 
     } catch (error) {
@@ -368,4 +402,5 @@ async function startServer() {
     }
 }
 
+// Start the application
 startServer();
