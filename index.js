@@ -14,6 +14,7 @@ const dbName = process.env.DB_NAME;
 app.use(express.json());
 
 let db;
+let mongoClient;
 
 // ======================================
 // HOME ROUTE
@@ -49,10 +50,13 @@ app.get("/lessons", async (req, res) => {
 });
 
 // ======================================
-// POST ORDER
+// POST - SAVE CUSTOMER ORDER
+// AND AUTOMATICALLY REDUCE SPACES
 // ======================================
 
 app.post("/orders", async (req, res) => {
+    let session;
+
     try {
         const { name, phone, lessonIds } = req.body || {};
 
@@ -64,77 +68,255 @@ app.post("/orders", async (req, res) => {
             !/^[0-9]+$/.test(phone.trim()) ||
             !Array.isArray(lessonIds) ||
             lessonIds.length === 0 ||
-            !lessonIds.every(Number.isInteger)
+            !lessonIds.every(
+                id => Number.isSafeInteger(id) && id > 0
+            )
         ) {
             return res.status(400).json({
                 message: "Invalid order information"
             });
         }
 
-        // Find selected lessons
-        const lessons = await db
-            .collection("lessons")
-            .find({
-                id: { $in: lessonIds }
-            })
-            .toArray();
-
-        // Verify that all lessons exist
-        if (lessons.length !== new Set(lessonIds).size) {
-            return res.status(400).json({
-                message: "One or more lessons are invalid"
-            });
-        }
-
-        // Check availability for each requested lesson
+        // Count spaces requested for each lesson
         const quantities = new Map();
 
         for (const id of lessonIds) {
-            quantities.set(id, (quantities.get(id) || 0) + 1);
+            quantities.set(
+                id,
+                (quantities.get(id) || 0) + 1
+            );
         }
 
-        for (const lesson of lessons) {
-            if (lesson.spaces < quantities.get(lesson.id)) {
+        // Start a MongoDB transaction
+        session = mongoClient.startSession();
+
+        let confirmation;
+
+        await session.withTransaction(async () => {
+            let total = 0;
+
+            // Process each selected lesson
+            for (const [id, quantity] of quantities) {
+
+                // Find the lesson in MongoDB
+                const lesson = await db
+                    .collection("lessons")
+                    .findOne(
+                        { id },
+                        { session }
+                    );
+
+                // Check that the lesson exists
+                if (!lesson) {
+                    const error = new Error(
+                        "One or more lessons are invalid"
+                    );
+                    error.statusCode = 400;
+                    throw error;
+                }
+
+                // Check available spaces
+                if (
+                    !Number.isSafeInteger(lesson.spaces) ||
+                    lesson.spaces < quantity
+                ) {
+                    const error = new Error(
+                        "Not enough available spaces"
+                    );
+                    error.statusCode = 409;
+                    throw error;
+                }
+
+                // Reduce available spaces
+                const updateResult = await db
+                    .collection("lessons")
+                    .updateOne(
+                        {
+                            id,
+                            spaces: { $gte: quantity }
+                        },
+                        {
+                            $inc: { spaces: -quantity }
+                        },
+                        { session }
+                    );
+
+                // Check whether the update succeeded
+                if (updateResult.modifiedCount !== 1) {
+                    const error = new Error(
+                        "Not enough available spaces"
+                    );
+                    error.statusCode = 409;
+                    throw error;
+                }
+
+                // Calculate the lesson cost
+                total += lesson.price * quantity;
+            }
+
+            // Create the order document
+            const order = {
+                name: name.trim(),
+                phone: phone.trim(),
+                lessonIds,
+                numberOfSpaces: lessonIds.length,
+                total,
+                createdAt: new Date()
+            };
+
+            // Save the order to MongoDB
+            const result = await db
+                .collection("orders")
+                .insertOne(order, { session });
+
+            confirmation = {
+                message: "Order saved successfully",
+                orderId: result.insertedId,
+                total
+            };
+        });
+
+        // Return successful booking response
+        res.status(201).json(confirmation);
+
+    } catch (error) {
+        console.error("Booking error:", error.name);
+
+        res.status(error.statusCode || 500).json({
+            message: error.statusCode
+                ? error.message
+                : "Failed to complete booking"
+        });
+
+    } finally {
+        if (session) {
+            await session.endSession();
+        }
+    }
+});
+
+// ======================================
+// PUT - UPDATE LESSON INFORMATION
+// ======================================
+
+app.put("/lessons/:id", async (req, res) => {
+    try {
+        const lessonId = Number(req.params.id);
+        const updates = req.body;
+
+        // Validate lesson ID
+        if (
+            !Number.isSafeInteger(lessonId) ||
+            lessonId <= 0
+        ) {
+            return res.status(400).json({
+                message: "Invalid lesson ID"
+            });
+        }
+
+        // Fields that can be updated
+        const allowedFields = [
+            "subject",
+            "location",
+            "price",
+            "spaces",
+            "icon"
+        ];
+
+        // Validate update object
+        if (
+            !updates ||
+            typeof updates !== "object" ||
+            Array.isArray(updates) ||
+            Object.keys(updates).length === 0 ||
+            Object.keys(updates).some(
+                field => !allowedFields.includes(field)
+            )
+        ) {
+            return res.status(400).json({
+                message: "Invalid lesson update"
+            });
+        }
+
+        // Validate text fields
+        for (const field of [
+            "subject",
+            "location",
+            "icon"
+        ]) {
+            if (
+                field in updates &&
+                (
+                    typeof updates[field] !== "string" ||
+                    !updates[field].trim()
+                )
+            ) {
                 return res.status(400).json({
-                    message: "Not enough available spaces"
+                    message: `Invalid ${field}`
                 });
             }
         }
 
-        // Calculate the total price
-        const total = lessonIds.reduce((sum, id) => {
-            const lesson = lessons.find(item => item.id === id);
+        // Validate price
+        if (
+            "price" in updates &&
+            (
+                typeof updates.price !== "number" ||
+                !Number.isFinite(updates.price) ||
+                updates.price < 0
+            )
+        ) {
+            return res.status(400).json({
+                message: "Invalid lesson price"
+            });
+        }
 
-            return sum + lesson.price;
-        }, 0);
+        // Validate spaces
+        if (
+            "spaces" in updates &&
+            (
+                !Number.isSafeInteger(updates.spaces) ||
+                updates.spaces < 0
+            )
+        ) {
+            return res.status(400).json({
+                message: "Invalid available spaces"
+            });
+        }
 
-        // Create the order
-        const order = {
-            name: name.trim(),
-            phone: phone.trim(),
-            lessonIds: lessonIds,
-            numberOfSpaces: lessonIds.length,
-            total: total,
-            createdAt: new Date()
-        };
-
-        // Save the order to MongoDB
+        // Update the lesson
         const result = await db
-            .collection("orders")
-            .insertOne(order);
+            .collection("lessons")
+            .updateOne(
+                { id: lessonId },
+                { $set: updates }
+            );
 
-        // Return confirmation
-        res.status(201).json({
-            message: "Order saved successfully",
-            orderId: result.insertedId,
-            total: total
+        // Check whether the lesson exists
+        if (result.matchedCount === 0) {
+            return res.status(404).json({
+                message: "Lesson not found"
+            });
+        }
+
+        // Retrieve the updated lesson
+        const updatedLesson = await db
+            .collection("lessons")
+            .findOne(
+                { id: lessonId },
+                { projection: { _id: 0 } }
+            );
+
+        res.json({
+            message: "Lesson updated successfully",
+            lesson: updatedLesson
         });
 
     } catch (error) {
-        console.error("Order error:", error.name);
+        console.error("Lesson update error:", error.name);
 
         res.status(500).json({
-            message: "Failed to save order"
+            message: "Failed to update lesson"
         });
     }
 });
@@ -150,18 +332,19 @@ async function startServer() {
         return;
     }
 
-    const client = new MongoClient(uri, {
-        serverSelectionTimeoutMS: 10000
-    });
-
     try {
+        // Create MongoDB client
+        mongoClient = new MongoClient(uri, {
+            serverSelectionTimeoutMS: 10000
+        });
+
         // Connect to MongoDB Atlas
-        await client.connect();
+        await mongoClient.connect();
 
-        // Select the database
-        db = client.db(dbName);
+        // Select database
+        db = mongoClient.db(dbName);
 
-        // Test database connection
+        // Verify database connection
         await db.command({ ping: 1 });
 
         console.log("MongoDB connected successfully!");
@@ -172,9 +355,15 @@ async function startServer() {
         });
 
     } catch (error) {
-        console.error("Database connection failed:", error.name);
+        console.error(
+            "Database connection failed:",
+            error.name
+        );
 
-        await client.close();
+        if (mongoClient) {
+            await mongoClient.close();
+        }
+
         process.exitCode = 1;
     }
 }
