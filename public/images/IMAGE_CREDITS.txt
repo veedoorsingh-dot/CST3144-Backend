@@ -1,0 +1,11 @@
+LearnHub - Wikimedia Commons image credits
+art.jpg | AnonymousUnknown author | CC0 | https://commons.wikimedia.org/wiki/File:Art_in_Education.jpg
+mathematics.jpg | Preply.com Images | CC BY 2.0 | https://commons.wikimedia.org/wiki/File:Math_Class_in_School.jpg
+science.jpg | ?????????????? | CC0 | https://commons.wikimedia.org/wiki/File:Chemistry-lab.JPG
+music.jpg | Raysonho @ Open Grid Scheduler / Grid Engine | CC0 | https://commons.wikimedia.org/wiki/File:PianoKeyboard2.jpg
+football.jpg | Keith | CC0 | https://commons.wikimedia.org/wiki/File:Soccer-1490541_960_720.jpg
+computer-science.jpg | Lorenzo Cafaro | CC0 | https://commons.wikimedia.org/wiki/File:Programming.jpg
+english.jpg | freestocks.org from Olsztyn, Poland | CC0 | https://commons.wikimedia.org/wiki/File:Open_book_(26421751605).jpg
+photography.jpg | Shalini krishnan | CC0 | https://commons.wikimedia.org/wiki/File:Camera_photography.jpg
+geography.jpg | naturalearthdata.com | CC0 | https://commons.wikimedia.org/wiki/File:World_map_geographical.jpg
+dance.jpg | Dan Hughes from Huddersfield, England | CC BY-SA 2.0 | https://commons.wikimedia.org/wiki/File:Baby_ballet.jpg

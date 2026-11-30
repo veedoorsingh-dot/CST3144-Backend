@@ -1,24 +1,35 @@
 
-require("dotenv").config({ quiet: true });
+require("dotenv").config();
 
 const express = require("express");
+const cors = require("cors");
+const path = require("path");
 const { MongoClient } = require("mongodb");
 
+// ========================================
+// EDUGO BACKEND CONFIGURATION
+// ========================================
+
 const app = express();
+
 const PORT = process.env.PORT || 3000;
+const MONGODB_URI = process.env.MONGODB_URI;
+const DB_NAME = process.env.DB_NAME || "CST3144";
 
-// MongoDB configuration
-const uri = process.env.MONGODB_URI;
-const dbName = process.env.DB_NAME;
+if (!MONGODB_URI) {
+    console.error("Missing MONGODB_URI in .env");
+    process.exit(1);
+}
 
-let db;
-let mongoClient;
+const client = new MongoClient(MONGODB_URI);
 
-// ======================================
-// LOGGER MIDDLEWARE
-// ======================================
+let lessonsCollection;
+let ordersCollection;
 
-// Log every incoming HTTP request
+// ========================================
+// REQUEST LOGGING MIDDLEWARE
+// ========================================
+
 app.use((req, res, next) => {
     const timestamp = new Date().toISOString();
 
@@ -29,131 +40,239 @@ app.use((req, res, next) => {
     next();
 });
 
-// Allow the server to receive JSON data
-app.use(express.json());
+// ========================================
+// CORS CONFIGURATION
+// ========================================
 
-// ======================================
-// HOME ROUTE
-// ======================================
+const allowedOrigins = [
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:5501",
+    "http://127.0.0.1:5501",
+    "https://veedoorsingh-dot.github.io"
+];
+
+app.use(cors({
+    origin: allowedOrigins,
+    methods: ["GET", "POST", "PUT"],
+    allowedHeaders: ["Content-Type", "x-admin-key"]
+}));
+
+// ========================================
+// JSON MIDDLEWARE
+// ========================================
+
+app.use(express.json({
+    limit: "20kb"
+}));
+
+// ========================================
+// STATIC LESSON IMAGES
+// ========================================
+
+app.use(
+    "/images",
+    express.static(
+        path.join(__dirname, "public", "images")
+    ),
+    (req, res) => {
+        res.status(404).json({
+            message: "Image not found"
+        });
+    }
+);
+
+// ========================================
+// CUSTOM BOOKING ERROR
+// ========================================
+
+class BookingError extends Error {
+    constructor(message, statusCode = 400) {
+        super(message);
+        this.name = "BookingError";
+        this.statusCode = statusCode;
+    }
+}
+
+// ========================================
+// GET /
+// BACKEND STATUS
+// ========================================
 
 app.get("/", (req, res) => {
-    res.json({
-        message: "CST3144 Backend API is running"
+    res.status(200).json({
+        message: "EduGo Backend API is running"
     });
 });
 
-// ======================================
-// GET - RETRIEVE ALL LESSONS
-// ======================================
+// ========================================
+// GET /lessons
+// RETRIEVE ALL LESSONS
+// ========================================
 
 app.get("/lessons", async (req, res) => {
     try {
-        const lessons = await db
-            .collection("lessons")
-            .find({}, {
-                projection: { _id: 0 }
+        const lessons = await lessonsCollection
+            .find(
+                {},
+                {
+                    projection: {
+                        _id: 0
+                    }
+                }
+            )
+            .sort({
+                id: 1
             })
-            .sort({ id: 1 })
             .toArray();
 
-        res.json(lessons);
+        res.status(200).json(lessons);
 
     } catch (error) {
         console.error(
-            "Error loading lessons:",
-            error.name
+            "Error retrieving lessons:",
+            error.message
         );
 
         res.status(500).json({
-            message: "Failed to load lessons"
+            message: "Failed to retrieve lessons"
         });
     }
 });
 
-// ======================================
-// POST - SAVE ORDER AND REDUCE SPACES
-// ======================================
+// ========================================
+// POST /orders
+// SAVE ORDER AND UPDATE SPACES
+// ========================================
 
 app.post("/orders", async (req, res) => {
-    let session;
+    const body = req.body || {};
+
+    const name =
+        typeof body.name === "string"
+            ? body.name.trim()
+            : "";
+
+    const phone =
+        typeof body.phone === "string"
+            ? body.phone.trim()
+            : "";
+
+    const lessonIds = body.lessonIds;
+
+    // Validate name
+    if (
+        !/^[A-Za-z ]+$/.test(name) ||
+        name.length > 100
+    ) {
+        return res.status(400).json({
+            message: "Please enter a valid customer name"
+        });
+    }
+
+    // Validate phone
+    if (
+        !/^[0-9]+$/.test(phone) ||
+        phone.length > 20
+    ) {
+        return res.status(400).json({
+            message: "Please enter a valid phone number"
+        });
+    }
+
+    // Validate selected lesson IDs
+    if (
+        !Array.isArray(lessonIds) ||
+        lessonIds.length === 0 ||
+        lessonIds.length > 100 ||
+        !lessonIds.every(
+            id => Number.isInteger(id) && id > 0
+        )
+    ) {
+        return res.status(400).json({
+            message: "Please select valid lessons"
+        });
+    }
+
+    // Count the quantity of each selected lesson
+    const quantities = new Map();
+
+    for (const id of lessonIds) {
+        quantities.set(
+            id,
+            (quantities.get(id) || 0) + 1
+        );
+    }
+
+    const uniqueIds = [...quantities.keys()];
+
+    const session = client.startSession();
+
+    let confirmation;
 
     try {
-        const { name, phone, lessonIds } = req.body || {};
-
-        // Validate customer information
-        if (
-            typeof name !== "string" ||
-            !/^[A-Za-z ]+$/.test(name.trim()) ||
-            typeof phone !== "string" ||
-            !/^[0-9]+$/.test(phone.trim()) ||
-            !Array.isArray(lessonIds) ||
-            lessonIds.length === 0 ||
-            !lessonIds.every(
-                id => Number.isSafeInteger(id) && id > 0
-            )
-        ) {
-            return res.status(400).json({
-                message: "Invalid order information"
-            });
-        }
-
-        // Count requested spaces for each lesson
-        const quantities = new Map();
-
-        for (const id of lessonIds) {
-            quantities.set(
-                id,
-                (quantities.get(id) || 0) + 1
-            );
-        }
-
-        // Start MongoDB transaction
-        session = mongoClient.startSession();
-
-        let confirmation;
-
+        // Transaction ensures orders and lesson
+        // availability are updated together.
         await session.withTransaction(async () => {
+
+            const lessons = await lessonsCollection
+                .find(
+                    {
+                        id: {
+                            $in: uniqueIds
+                        }
+                    },
+                    { session }
+                )
+                .toArray();
+
+            if (lessons.length !== uniqueIds.length) {
+                throw new BookingError(
+                    "One or more selected lessons no longer exist",
+                    404
+                );
+            }
+
+            const lessonsById = new Map(
+                lessons.map(lesson => [
+                    lesson.id,
+                    lesson
+                ])
+            );
+
             let total = 0;
+            const items = [];
 
             for (const [id, quantity] of quantities) {
 
-                // Find the selected lesson
-                const lesson = await db
-                    .collection("lessons")
-                    .findOne(
-                        { id },
-                        { session }
-                    );
+                const lesson = lessonsById.get(id);
 
-                if (!lesson) {
-                    const error = new Error(
-                        "One or more lessons are invalid"
-                    );
-
-                    error.statusCode = 400;
-                    throw error;
-                }
-
-                // Check available spaces
                 if (
-                    !Number.isSafeInteger(lesson.spaces) ||
-                    lesson.spaces < quantity
+                    !Number.isFinite(lesson.price) ||
+                    !Number.isInteger(lesson.spaces)
                 ) {
-                    const error = new Error(
-                        "Not enough available spaces"
+                    throw new BookingError(
+                        "Invalid lesson data",
+                        500
                     );
-
-                    error.statusCode = 409;
-                    throw error;
                 }
 
-                // Reduce available spaces
-                const updateResult = await db
-                    .collection("lessons")
-                    .updateOne(
+                if (lesson.spaces < quantity) {
+                    throw new BookingError(
+                        `Not enough spaces available for ${lesson.subject}`,
+                        409
+                    );
+                }
+
+                // Only decrease availability when
+                // sufficient spaces remain.
+                const updateResult =
+                    await lessonsCollection.updateOne(
                         {
-                            id,
-                            spaces: { $gte: quantity }
+                            _id: lesson._id,
+                            spaces: {
+                                $gte: quantity
+                            }
                         },
                         {
                             $inc: {
@@ -164,155 +283,208 @@ app.post("/orders", async (req, res) => {
                     );
 
                 if (updateResult.modifiedCount !== 1) {
-                    const error = new Error(
-                        "Not enough available spaces"
+                    throw new BookingError(
+                        `Could not reserve ${lesson.subject}`,
+                        409
                     );
-
-                    error.statusCode = 409;
-                    throw error;
                 }
 
-                // Calculate total price
-                total += lesson.price * quantity;
+                const subtotal =
+                    lesson.price * quantity;
+
+                total += subtotal;
+
+                items.push({
+                    lessonId: id,
+                    subject: lesson.subject,
+                    price: lesson.price,
+                    quantity,
+                    subtotal
+                });
             }
 
-            // Create customer order
-            const order = {
-                name: name.trim(),
-                phone: phone.trim(),
-                lessonIds,
-                numberOfSpaces: lessonIds.length,
+            // Store the booking in MongoDB
+            const orderDocument = {
+                name,
+                phone,
+                lessonIds: [...lessonIds],
+                items,
                 total,
                 createdAt: new Date()
             };
 
-            // Save order to MongoDB
-            const result = await db
-                .collection("orders")
-                .insertOne(order, { session });
+            const result =
+                await ordersCollection.insertOne(
+                    orderDocument,
+                    { session }
+                );
 
             confirmation = {
                 message: "Order saved successfully",
-                orderId: result.insertedId,
+                orderId: result.insertedId.toString(),
                 total
             };
+
+        }, {
+            readConcern: {
+                level: "snapshot"
+            },
+            writeConcern: {
+                w: "majority"
+            }
         });
 
-        res.status(201).json(confirmation);
+        return res.status(201).json(confirmation);
 
     } catch (error) {
         console.error(
-            "Booking error:",
-            error.name
+            "Order error:",
+            error.message
         );
 
-        res.status(error.statusCode || 500).json({
-            message: error.statusCode
-                ? error.message
-                : "Failed to complete booking"
+        if (error instanceof BookingError) {
+            return res.status(error.statusCode).json({
+                message: error.message
+            });
+        }
+
+        return res.status(500).json({
+            message: "Unable to process order"
         });
 
     } finally {
-        if (session) {
-            await session.endSession();
-        }
+        await session.endSession();
     }
 });
 
-// ======================================
-// PUT - UPDATE LESSON INFORMATION
-// ======================================
+// ========================================
+// PUT /lessons/:id
+// UPDATE AN EXISTING LESSON
+// ========================================
 
 app.put("/lessons/:id", async (req, res) => {
     try {
-        const lessonId = Number(req.params.id);
-        const updates = req.body;
+        // Prevent public users from changing
+        // lesson prices and available spaces.
+        const adminKey = process.env.ADMIN_API_KEY;
 
-        // Validate lesson ID
-        if (
-            !Number.isSafeInteger(lessonId) ||
-            lessonId <= 0
-        ) {
+        if (!adminKey) {
+            return res.status(503).json({
+                message: "Lesson editing is not configured"
+            });
+        }
+
+        if (req.get("x-admin-key") !== adminKey) {
+            return res.status(401).json({
+                message: "Unauthorized"
+            });
+        }
+
+        const id = Number(req.params.id);
+
+        if (!Number.isInteger(id) || id <= 0) {
             return res.status(400).json({
                 message: "Invalid lesson ID"
             });
         }
 
-        // Allowed fields
         const allowedFields = [
             "subject",
             "location",
             "price",
             "spaces",
-            "icon"
+            "icon",
+            "image"
         ];
 
+        const updates = {};
+        const body = req.body;
+
         if (
-            !updates ||
-            typeof updates !== "object" ||
-            Array.isArray(updates) ||
-            Object.keys(updates).length === 0 ||
-            Object.keys(updates).some(
-                field => !allowedFields.includes(field)
-            )
+            !body ||
+            typeof body !== "object" ||
+            Array.isArray(body)
         ) {
             return res.status(400).json({
-                message: "Invalid lesson update"
+                message: "Invalid update data"
             });
         }
 
-        // Validate text fields
-        for (const field of [
-            "subject",
-            "location",
-            "icon"
-        ]) {
-            if (
-                field in updates &&
-                (
-                    typeof updates[field] !== "string" ||
-                    !updates[field].trim()
-                )
-            ) {
+        for (const [field, value] of Object.entries(body)) {
+
+            if (!allowedFields.includes(field)) {
                 return res.status(400).json({
-                    message: `Invalid ${field}`
+                    message: `Field not allowed: ${field}`
                 });
+            }
+
+            if (["subject", "location", "icon"].includes(field)) {
+
+                if (
+                    typeof value !== "string" ||
+                    !value.trim() ||
+                    value.length > 100
+                ) {
+                    return res.status(400).json({
+                        message: `Invalid ${field}`
+                    });
+                }
+
+                updates[field] = value.trim();
+
+            } else if (field === "image") {
+
+                if (
+                    typeof value !== "string" ||
+                    !/^[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(value)
+                ) {
+                    return res.status(400).json({
+                        message: "Invalid image filename"
+                    });
+                }
+
+                updates.image = value;
+
+            } else if (field === "price") {
+
+                if (
+                    !Number.isFinite(value) ||
+                    value < 0
+                ) {
+                    return res.status(400).json({
+                        message: "Invalid lesson price"
+                    });
+                }
+
+                updates.price = value;
+
+            } else if (field === "spaces") {
+
+                if (
+                    !Number.isInteger(value) ||
+                    value < 0
+                ) {
+                    return res.status(400).json({
+                        message: "Invalid available spaces"
+                    });
+                }
+
+                updates.spaces = value;
             }
         }
 
-        // Validate price
-        if (
-            "price" in updates &&
-            (
-                typeof updates.price !== "number" ||
-                !Number.isFinite(updates.price) ||
-                updates.price < 0
-            )
-        ) {
+        if (Object.keys(updates).length === 0) {
             return res.status(400).json({
-                message: "Invalid lesson price"
+                message: "No fields provided for update"
             });
         }
 
-        // Validate spaces
-        if (
-            "spaces" in updates &&
-            (
-                !Number.isSafeInteger(updates.spaces) ||
-                updates.spaces < 0
-            )
-        ) {
-            return res.status(400).json({
-                message: "Invalid available spaces"
-            });
-        }
-
-        // Update MongoDB lesson
-        const result = await db
-            .collection("lessons")
-            .updateOne(
-                { id: lessonId },
-                { $set: updates }
+        const result =
+            await lessonsCollection.updateOne(
+                { id },
+                {
+                    $set: updates
+                }
             );
 
         if (result.matchedCount === 0) {
@@ -321,86 +493,98 @@ app.put("/lessons/:id", async (req, res) => {
             });
         }
 
-        // Retrieve updated lesson
-        const updatedLesson = await db
-            .collection("lessons")
-            .findOne(
-                { id: lessonId },
+        const updatedLesson =
+            await lessonsCollection.findOne(
+                { id },
                 {
-                    projection: { _id: 0 }
+                    projection: {
+                        _id: 0
+                    }
                 }
             );
 
-        res.json({
+        return res.status(200).json({
             message: "Lesson updated successfully",
             lesson: updatedLesson
         });
 
     } catch (error) {
         console.error(
-            "Lesson update error:",
-            error.name
+            "Error updating lesson:",
+            error.message
         );
 
-        res.status(500).json({
+        return res.status(500).json({
             message: "Failed to update lesson"
         });
     }
 });
 
-// ======================================
-// MONGODB CONNECTION AND SERVER
-// ======================================
+// ========================================
+// API 404 HANDLER
+// ========================================
 
-async function startServer() {
-    if (!uri || !dbName) {
-        console.error(
-            "MongoDB configuration is missing."
-        );
+app.use((req, res) => {
+    res.status(404).json({
+        message: "Route not found"
+    });
+});
 
-        process.exitCode = 1;
-        return;
+// ========================================
+// GENERAL ERROR HANDLER
+// ========================================
+
+app.use((error, req, res, next) => {
+    console.error("Server error:", error.message);
+
+    if (error.type === "entity.parse.failed") {
+        return res.status(400).json({
+            message: "Invalid JSON request"
+        });
     }
 
+    return res.status(500).json({
+        message: "Internal server error"
+    });
+});
+
+// ========================================
+// CONNECT MONGODB AND START SERVER
+// ========================================
+
+async function startServer() {
     try {
-        // Create MongoDB client
-        mongoClient = new MongoClient(uri, {
-            serverSelectionTimeoutMS: 10000
+        await client.connect();
+
+        const database = client.db(DB_NAME);
+
+        await database.command({
+            ping: 1
         });
 
-        // Connect to MongoDB Atlas
-        await mongoClient.connect();
+        lessonsCollection =
+            database.collection("lessons");
 
-        // Select database
-        db = mongoClient.db(dbName);
-
-        // Check database connection
-        await db.command({ ping: 1 });
+        ordersCollection =
+            database.collection("orders");
 
         console.log(
             "MongoDB connected successfully!"
         );
 
-        // Start Express server
         app.listen(PORT, () => {
             console.log(
-                `Server running on port ${PORT}`
+                `EduGo backend running at http://localhost:${PORT}`
             );
         });
 
     } catch (error) {
         console.error(
-            "Database connection failed:",
-            error.name
+            "MongoDB connection failed:",
+            error.message
         );
 
-        if (mongoClient) {
-            await mongoClient.close();
-        }
-
-        process.exitCode = 1;
+        process.exit(1);
     }
 }
-
-// Start the application
 startServer();
