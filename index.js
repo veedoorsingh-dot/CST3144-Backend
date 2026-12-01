@@ -141,6 +141,144 @@ app.get("/lessons", async (req, res) => {
 });
 
 // ========================================
+// CHALLENGE 1: SEARCH LESSONS (6%)
+// GET /lessons/search?q=art&teacher=T01
+// Search happens on the backend.
+// ========================================
+
+app.get("/lessons/search", async (req, res) => {
+    try {
+        const q = typeof req.query.q === "string"
+            ? req.query.q.trim().toLowerCase()
+            : "";
+        const teacherId = typeof req.query.teacher === "string"
+            ? req.query.teacher.trim()
+            : "";
+
+        if (q.length > 100 || teacherId.length > 100) {
+            return res.status(400).json({
+                message: "Search input is too long"
+            });
+        }
+
+        // Load from MongoDB in Express, rather than filtering
+        // the entire response on the frontend.
+        let lessons = await lessonsCollection
+            .find({}, { projection: { _id: 0 } })
+            .sort({ id: 1 })
+            .toArray();
+
+        if (teacherId) {
+            lessons = lessons.filter(lesson =>
+                lesson.teacher?.id === teacherId
+            );
+        }
+
+        if (q) {
+            lessons = lessons.filter(lesson => {
+                const attributes = [
+                    lesson.subject,
+                    lesson.title,
+                    lesson.location,
+                    lesson.price,
+                    lesson.spaces,
+                    lesson.teacher?.firstName,
+                    lesson.teacher?.lastName
+                ];
+                return attributes.some(value =>
+                    String(value ?? "").toLowerCase().includes(q)
+                );
+            });
+        }
+
+        return res.status(200).json(lessons);
+    } catch (error) {
+        console.error("Search error:", error.message);
+        return res.status(500).json({
+            message: "Failed to search lessons"
+        });
+    }
+});
+
+// ========================================
+// CHALLENGE 2: TEACHER DIRECTORY (8%)
+// GET /teachers
+// ========================================
+
+app.get("/teachers", async (req, res) => {
+    try {
+        const lessons = await lessonsCollection
+            .find({ "teacher.id": { $exists: true } }, {
+                projection: { _id: 0, teacher: 1 }
+            })
+            .toArray();
+
+        const uniqueTeachers = new Map();
+        for (const lesson of lessons) {
+            const teacher = lesson.teacher;
+            if (teacher?.id && teacher.firstName && teacher.lastName) {
+                uniqueTeachers.set(teacher.id, teacher);
+            }
+        }
+
+        const teachers = [...uniqueTeachers.values()].sort((a, b) =>
+            `${a.firstName} ${a.lastName}`.localeCompare(
+                `${b.firstName} ${b.lastName}`
+            )
+        );
+
+        return res.status(200).json(teachers);
+    } catch (error) {
+        console.error("Teachers error:", error.message);
+        return res.status(500).json({
+            message: "Failed to retrieve teachers"
+        });
+    }
+});
+
+// ========================================
+// CHALLENGE 3: ENROLMENT (6%)
+// GET /enrolment/:lessonid
+// Counts purchased places from saved orders.
+// ========================================
+
+app.get("/enrolment/:lessonid", async (req, res) => {
+    try {
+        const lessonId = Number(req.params.lessonid);
+        if (!Number.isSafeInteger(lessonId) || lessonId <= 0) {
+            return res.status(400).json({
+                message: "Invalid lesson ID"
+            });
+        }
+
+        const lesson = await lessonsCollection.findOne({ id: lessonId });
+        if (!lesson) {
+            return res.status(404).json({ message: "Lesson not found" });
+        }
+
+        // Existing POST /orders stores one lesson ID per purchased
+        // space; e.g. [1001,1001,1002] = two Art + one Maths.
+        const counts = await ordersCollection.aggregate([
+            { $match: { lessonIds: lessonId } },
+            { $unwind: "$lessonIds" },
+            { $match: { lessonIds: lessonId } },
+            { $count: "enrolment" }
+        ]).toArray();
+
+        return res.status(200).json({
+            lessonId,
+            subject: lesson.subject,
+            enrolment: counts[0]?.enrolment ?? 0
+        });
+    } catch (error) {
+        console.error("Enrolment error:", error.message);
+        return res.status(500).json({
+            message: "Failed to retrieve enrolment"
+        });
+    }
+});
+
+// ========================================
 // POST /orders
 // SAVE ORDER AND UPDATE SPACES
 // ========================================
@@ -394,7 +532,8 @@ app.put("/lessons/:id", async (req, res) => {
             "price",
             "spaces",
             "icon",
-            "image"
+            "image",
+            "teacher"
         ];
 
         const updates = {};
@@ -470,6 +609,32 @@ app.put("/lessons/:id", async (req, res) => {
                 }
 
                 updates.spaces = value;
+
+            } else if (field === "teacher") {
+                // Expected structure:
+                // {id:"T01", firstName:"Maya", lastName:"Patel"}
+                const keys = ["id", "firstName", "lastName"];
+                const validTeacher = value &&
+                    typeof value === "object" &&
+                    !Array.isArray(value) &&
+                    keys.every(key =>
+                        typeof value[key] === "string" &&
+                        value[key].trim().length > 0 &&
+                        value[key].length <= 100
+                    ) &&
+                    Object.keys(value).every(key => keys.includes(key));
+
+                if (!validTeacher) {
+                    return res.status(400).json({
+                        message: "Invalid teacher information"
+                    });
+                }
+
+                updates.teacher = {
+                    id: value.id.trim(),
+                    firstName: value.firstName.trim(),
+                    lastName: value.lastName.trim()
+                };
             }
         }
 
